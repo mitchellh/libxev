@@ -576,7 +576,10 @@ pub const Loop = struct {
                 switch (v.c.flags.state) {
                     .dead, .deleting => {},
                     .adding => v.c.flags.state = .dead,
-                    .active => self.stop_completion(v.c),
+
+                    // Work already on the thread pool can't be taken back:
+                    // it completes, and reports, as it would have.
+                    .active => if (!v.c.flags.threadpool) self.stop_completion(v.c),
                 }
 
                 // We always run timers
@@ -878,6 +881,21 @@ pub const Loop = struct {
                 null,
             ) catch unreachable;
             completion.close_dup();
+
+            // Nothing else will tell the operation that it is over. It is
+            // dead first: its callback may free it, or start it again.
+            if (completion.flags.state == .active) self.active -= 1;
+            completion.flags.state = .dead;
+            switch (completion.callback(
+                completion.userdata,
+                self,
+                completion,
+                completion.canceled(),
+            )) {
+                .disarm => {},
+                .rearm => self.start(completion),
+            }
+            return;
         } else switch (completion.op) {
             .timer => |*v| {
                 const c = v.c;
@@ -1136,6 +1154,31 @@ pub const Completion = struct {
         if (!self.flags.dup or self.flags.dup_fd <= 0) return;
         xev_posix.close(self.flags.dup_fd);
         self.flags.dup_fd = 0;
+    }
+
+    /// The result that tells an operation it was canceled before it
+    /// completed. Only for operations that wait in epoll.
+    fn canceled(self: *Completion) Result {
+        return switch (self.op) {
+            .accept => .{ .accept = error.Canceled },
+            .connect => .{ .connect = error.Canceled },
+            .poll => .{ .poll = error.Canceled },
+            .read => .{ .read = error.Canceled },
+            .pread => .{ .pread = error.Canceled },
+            .write => .{ .write = error.Canceled },
+            .pwrite => .{ .pwrite = error.Canceled },
+            .send => .{ .send = error.Canceled },
+            .recv => .{ .recv = error.Canceled },
+            .sendmsg => .{ .sendmsg = error.Canceled },
+            .recvmsg => .{ .recvmsg = error.Canceled },
+
+            .noop,
+            .cancel,
+            .close,
+            .shutdown,
+            .timer,
+            => unreachable,
+        };
     }
 
     /// Returns the fd associated with the completion (if any).
@@ -1403,6 +1446,7 @@ pub const PosixShutdownError = error{
 
 pub const AcceptError = EpollCtlError || error{
     DupFailed,
+    Canceled,
     Unknown,
 };
 
@@ -1412,6 +1456,7 @@ pub const CloseError = EpollCtlError || ThreadPoolError || error{
 
 pub const PollError = EpollCtlError || error{
     DupFailed,
+    Canceled,
     Unknown,
 };
 
@@ -1421,6 +1466,7 @@ pub const ShutdownError = EpollCtlError || PosixShutdownError || error{
 
 pub const ConnectError = EpollCtlError || std.Io.net.IpAddress.ConnectError || xev_posix.ConnectError || error{
     DupFailed,
+    Canceled,
     Unknown,
 };
 
@@ -1430,6 +1476,7 @@ pub const ReadError = ThreadPoolError || EpollCtlError ||
     xev_posix.RecvFromError ||
     error{
         DupFailed,
+        Canceled,
         EOF,
         Unknown,
     };
@@ -1440,6 +1487,7 @@ pub const WriteError = ThreadPoolError || EpollCtlError ||
     xev_posix.SendError ||
     error{
         DupFailed,
+        Canceled,
         Unknown,
     };
 
@@ -2254,4 +2302,173 @@ test "epoll: registration failure closes duplicated fd" {
         posix.E.BADF,
         posix.errno(posix.system.fcntl(dup_fd, posix.F.GETFD, @as(usize, 0))),
     );
+}
+
+test "epoll: a canceled operation is told" {
+    const testing = std.testing;
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    const pipe = try xev_posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer xev_posix.close(pipe[0]);
+    defer xev_posix.close(pipe[1]);
+
+    // A read that nothing is going to satisfy.
+    const Told = struct { calls: usize = 0, canceled: bool = false };
+    var told: Told = .{};
+    var read_buf: [1]u8 = undefined;
+    var c_read: Completion = .{
+        .op = .{ .read = .{
+            .fd = pipe[0],
+            .buffer = .{ .slice = &read_buf },
+        } },
+        .userdata = &told,
+        .callback = (struct {
+            fn callback(
+                ud: ?*anyopaque,
+                _: *Loop,
+                _: *Completion,
+                r: Result,
+            ) CallbackAction {
+                const t: *Told = @ptrCast(@alignCast(ud.?));
+                t.calls += 1;
+                if (r.read) |_| {} else |err| t.canceled = err == error.Canceled;
+                return .disarm;
+            }
+        }).callback,
+        .flags = .{ .dup = true },
+    };
+    loop.add(&c_read);
+    try loop.run(.no_wait);
+    try testing.expectEqual(0, told.calls);
+
+    var c_cancel: Completion = .{ .op = .{ .cancel = .{ .c = &c_read } } };
+    loop.add(&c_cancel);
+    try loop.run(.until_done);
+
+    try testing.expectEqual(1, told.calls);
+    try testing.expect(told.canceled);
+    try testing.expectEqual(CompletionState.dead, c_read.state());
+}
+
+test "epoll: a canceled operation that rearms waits again" {
+    const testing = std.testing;
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    const pipe = try xev_posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer xev_posix.close(pipe[0]);
+    defer xev_posix.close(pipe[1]);
+
+    const Told = struct { canceled: usize = 0, readable: usize = 0 };
+    var told: Told = .{};
+    var c_poll: Completion = .{
+        .op = .{ .poll = .{
+            .fd = pipe[0],
+            .events = linux.EPOLL.IN,
+        } },
+        .userdata = &told,
+        .callback = (struct {
+            fn callback(
+                ud: ?*anyopaque,
+                _: *Loop,
+                _: *Completion,
+                r: Result,
+            ) CallbackAction {
+                const t: *Told = @ptrCast(@alignCast(ud.?));
+                if (r.poll) |_| {
+                    t.readable += 1;
+                    return .disarm;
+                } else |err| {
+                    if (err == error.Canceled) t.canceled += 1;
+                    return .rearm;
+                }
+            }
+        }).callback,
+    };
+    loop.add(&c_poll);
+    try loop.run(.no_wait);
+
+    var c_cancel: Completion = .{ .op = .{ .cancel = .{ .c = &c_poll } } };
+    loop.add(&c_cancel);
+    try loop.run(.no_wait);
+    try testing.expectEqual(1, told.canceled);
+    try testing.expectEqual(0, told.readable);
+    try testing.expectEqual(CompletionState.active, c_poll.state());
+
+    _ = try xev_posix.write(pipe[1], "x");
+    try loop.run(.until_done);
+    try testing.expectEqual(1, told.canceled);
+    try testing.expectEqual(1, told.readable);
+}
+
+test "epoll: canceling work on the thread pool lets it finish" {
+    const testing = std.testing;
+
+    var tpool = ThreadPool.init(.{});
+    defer tpool.deinit();
+    defer tpool.shutdown();
+    var loop = try Loop.init(.{ .thread_pool = &tpool });
+    defer loop.deinit();
+
+    // Blocking, so that the pool's thread sits in the read.
+    const pipe = try xev_posix.pipe2(.{ .CLOEXEC = true });
+    defer xev_posix.close(pipe[0]);
+    defer xev_posix.close(pipe[1]);
+
+    const Told = struct { calls: usize = 0, read: usize = 0 };
+    var told: Told = .{};
+    var read_buf: [1]u8 = undefined;
+    var c_read: Completion = .{
+        .op = .{ .read = .{
+            .fd = pipe[0],
+            .buffer = .{ .slice = &read_buf },
+        } },
+        .userdata = &told,
+        .callback = (struct {
+            fn callback(
+                ud: ?*anyopaque,
+                _: *Loop,
+                _: *Completion,
+                r: Result,
+            ) CallbackAction {
+                const t: *Told = @ptrCast(@alignCast(ud.?));
+                t.calls += 1;
+                t.read = r.read catch 0;
+                return .disarm;
+            }
+        }).callback,
+        .flags = .{ .threadpool = true },
+    };
+    loop.add(&c_read);
+    try loop.run(.no_wait);
+
+    var cancel_done = false;
+    var c_cancel: Completion = .{
+        .op = .{ .cancel = .{ .c = &c_read } },
+        .userdata = &cancel_done,
+        .callback = (struct {
+            fn callback(
+                ud: ?*anyopaque,
+                _: *Loop,
+                _: *Completion,
+                r: Result,
+            ) CallbackAction {
+                _ = r.cancel catch unreachable;
+                @as(*bool, @ptrCast(ud.?)).* = true;
+                return .disarm;
+            }
+        }).callback,
+    };
+    loop.add(&c_cancel);
+    try loop.run(.no_wait);
+    try testing.expect(cancel_done);
+    try testing.expectEqual(0, told.calls);
+
+    _ = try xev_posix.write(pipe[1], "x");
+    try loop.run(.until_done);
+    try testing.expectEqual(1, told.calls);
+    try testing.expectEqual(1, told.read);
 }
