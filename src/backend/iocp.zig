@@ -457,7 +457,19 @@ pub const Loop = struct {
                 c.callback = cb;
 
                 // If the cancellation is active, we assume its for this timer.
-                if (c_cancel.state() == .active) return;
+                if (c_cancel.state() == .active) {
+                    // Unless it is done and only its callback is left, which
+                    // timers that are due run before: the timer is back in
+                    // the heap by then, and nothing else would move it.
+                    if (c_cancel.result != null and c.result == null) {
+                        const t = &c.op.timer;
+                        self.timers.remove(t);
+                        t.next = t.reset.?;
+                        t.reset = null;
+                        self.timers.insert(t);
+                    }
+                    return;
+                }
                 assert(c_cancel.state() == .dead and c.state() == .active);
                 c_cancel.* = .{ .op = .{ .cancel = .{ .c = c } } };
                 self.add(c_cancel);
@@ -1684,6 +1696,52 @@ test "iocp: timer reset before tick" {
     try testing.expect(trigger.? == .expiration);
     try testing.expect(c1.state() == .dead);
     try testing.expect(c_cancel.state() == .dead);
+}
+
+test "iocp: timer reset from a timer due as an earlier reset is carried out" {
+    const testing = std.testing;
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    const State = struct {
+        timer: Completion = undefined,
+        cancel: Completion = .{},
+        fired: bool = false,
+        gave_up: bool = false,
+
+        fn onTimer(ud: ?*anyopaque, _: *Loop, _: *Completion, r: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.fired = (r.timer catch unreachable) == .expiration;
+            return .disarm;
+        }
+
+        fn onDue(ud: ?*anyopaque, l: *Loop, _: *Completion, _: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            l.timer_reset(&self.timer, &self.cancel, 1, self, onTimer);
+            return .disarm;
+        }
+
+        fn onLimit(ud: ?*anyopaque, _: *Loop, _: *Completion, _: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.gave_up = true;
+            return .disarm;
+        }
+    };
+    var state: State = .{};
+    loop.timer(&state.timer, 100_000, &state, State.onTimer);
+    var limit: Completion = undefined;
+    loop.timer(&limit, 2_000, &state, State.onLimit);
+    try loop.run(.no_wait);
+
+    // The next tick carries this reset out first, then runs the timer that
+    // is due, and only then the callback of the reset's cancellation.
+    loop.timer_reset(&state.timer, &state.cancel, 200_000, &state, State.onTimer);
+    var due: Completion = undefined;
+    loop.timer(&due, 0, &state, State.onDue);
+    while (!state.fired and !state.gave_up) try loop.run(.once);
+    try testing.expect(state.fired);
+    try testing.expect(state.timer.state() == .dead);
 }
 
 test "iocp: timer reset after trigger" {
