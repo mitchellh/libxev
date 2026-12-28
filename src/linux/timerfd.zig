@@ -20,7 +20,7 @@ pub const Timerfd = struct {
         flags: linux.TFD,
     ) !Timerfd {
         const res = linux.timerfd_create(clock, flags);
-        return switch (posix.errno(res)) {
+        return switch (linux.errno(res)) {
             .SUCCESS => .{ .fd = @as(i32, @intCast(res)) },
             else => error.UnknownError,
         };
@@ -44,7 +44,7 @@ pub const Timerfd = struct {
             @as(?*linux.itimerspec, @ptrCast(old_value)),
         );
 
-        return switch (posix.errno(res)) {
+        return switch (linux.errno(res)) {
             .SUCCESS => {},
             else => error.UnknownError,
         };
@@ -54,7 +54,7 @@ pub const Timerfd = struct {
     pub fn get(self: *const Timerfd) !Spec {
         var out: Spec = undefined;
         const res = linux.timerfd_gettime(self.fd, @as(*linux.itimerspec, @ptrCast(&out)));
-        return switch (posix.errno(res)) {
+        return switch (linux.errno(res)) {
             .SUCCESS => out,
             else => error.UnknownError,
         };
@@ -87,4 +87,9 @@ test Timerfd {
     var old: Timerfd.Spec = undefined;
     try t.set(.{}, &.{ .value = .{ .seconds = 0 } }, &old);
     try testing.expect(old.value.seconds > 0);
+
+    // No descriptor at all
+    const none: Timerfd = .{ .fd = -1 };
+    try testing.expectError(error.UnknownError, none.get());
+    try testing.expectError(error.UnknownError, none.set(.{}, &.{}, null));
 }

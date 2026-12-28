@@ -43,7 +43,7 @@ fn ProcessPidFd(comptime xev: type) type {
             // Note: SOCK_NONBLOCK == PIDFD_NONBLOCK but we should PR that
             // over to Zig.
             const res = linux.pidfd_open(pid, posix.SOCK.NONBLOCK);
-            const fd = switch (posix.errno(res)) {
+            const fd = switch (linux.errno(res)) {
                 .SUCCESS => @as(posix.fd_t, @intCast(res)),
                 .INVAL => return error.InvalidArgument,
                 .MFILE => return error.ProcessFdQuotaExceeded,
@@ -109,7 +109,7 @@ fn ProcessPidFd(comptime xev: type) type {
                             var info: linux.siginfo_t = undefined;
                             const res = linux.waitid(.PIDFD, fd, &info, linux.W.EXITED, null);
 
-                            break :arg switch (posix.errno(res)) {
+                            break :arg switch (linux.errno(res)) {
                                 .SUCCESS => @as(u32, @intCast(info.fields.common.second.sigchld.status)),
                                 .CHILD => error.InvalidChild,
 
@@ -575,6 +575,41 @@ fn ProcessTests(
             // Wait for wake
             try loop.run(.until_done);
             try testing.expectEqual(@as(u32, 0), code.?);
+        }
+
+        test "process wait on a child that was waited for already" {
+            // The other backends learn the exit code without waiting for it.
+            if (builtin.os.tag != .linux) return error.SkipZigTest;
+            const testing = std.testing;
+            const io = testing.io;
+
+            var child = try std.process.spawn(io, .{ .argv = argv_42 });
+
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+
+            var p = try Impl.init(child.id.?);
+            defer p.deinit();
+
+            _ = try child.wait(io);
+
+            const Outcome = ?(Impl.WaitError!u32);
+            var outcome: Outcome = null;
+            var c_wait: xev.Completion = .{};
+            p.wait(&loop, &c_wait, Outcome, &outcome, (struct {
+                fn callback(
+                    ud: ?*Outcome,
+                    _: *xev.Loop,
+                    _: *xev.Completion,
+                    r: Impl.WaitError!u32,
+                ) xev.CallbackAction {
+                    ud.?.* = r;
+                    return .disarm;
+                }
+            }).callback);
+
+            try loop.run(.until_done);
+            try testing.expectError(error.InvalidChild, outcome.?);
         }
     };
 }

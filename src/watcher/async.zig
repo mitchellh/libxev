@@ -60,8 +60,11 @@ fn AsyncEventFd(comptime xev: type) type {
                     // Use the raw linux syscall.
                     else => blk: {
                         const rc = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
-                        break :blk switch (std.posix.errno(rc)) {
+                        break :blk switch (std.os.linux.errno(rc)) {
                             .SUCCESS => @as(std.posix.fd_t, @intCast(rc)),
+                            .MFILE => return error.ProcessFdQuotaExceeded,
+                            .NFILE => return error.SystemFdQuotaExceeded,
+                            .NODEV, .NOMEM => return error.SystemResources,
                             else => |err| return std.posix.unexpectedErrno(err),
                         };
                     },
@@ -754,6 +757,15 @@ fn AsyncTests(comptime xev: type, comptime Impl: type) type {
             wake = false;
             try loop.run(.no_wait);
             try testing.expect(!wake);
+        }
+
+        test "async: init with no descriptor left is an error" {
+            if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+            const limit = try posix.getrlimit(.NOFILE);
+            try posix.setrlimit(.NOFILE, .{ .cur = 0, .max = limit.max });
+            defer posix.setrlimit(.NOFILE, limit) catch {};
+            try std.testing.expectError(error.ProcessFdQuotaExceeded, Impl.init());
         }
 
         test "async: notify first" {
