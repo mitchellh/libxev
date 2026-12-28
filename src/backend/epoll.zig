@@ -1086,17 +1086,18 @@ pub const Completion = struct {
                     err,
             },
 
-            .recvmsg => |*op| res: {
-                const res = std.os.linux.recvmsg(op.fd, op.msghdr, 0);
-                break :res .{
-                    .recvmsg = if (res == 0)
-                        error.EOF
-                    else if (res > 0)
-                        res
-                    else switch (linux.errno(res)) {
+            .recvmsg => |*op| .{
+                .recvmsg = while (true) {
+                    const res = linux.recvmsg(op.fd, op.msghdr, 0);
+                    break switch (linux.errno(res)) {
+                        .SUCCESS => if (res == 0) error.EOF else res,
+                        .INTR => continue,
+                        .AGAIN => error.WouldBlock,
+                        .CONNREFUSED => error.ConnectionRefused,
+                        .NOMEM => error.SystemResources,
                         else => |err| posix.unexpectedErrno(err),
-                    },
-                };
+                    };
+                },
             },
 
             .recv => |*op| res: {
@@ -2009,6 +2010,53 @@ test "epoll: socket accept/connect/send/recv/close" {
     try loop.run(.until_done);
     try testing.expect(ln == 0);
     try testing.expect(client_conn == 0);
+}
+
+test "epoll: recvmsg reports what went wrong" {
+    const testing = std.testing;
+
+    var loop = try Loop.init(.{});
+    defer loop.deinit();
+
+    // Whoever had this port is gone.
+    var address = try net.Address.parseIp4("127.0.0.1", 0);
+    var len = address.getOsSockLen();
+    {
+        const gone = try xev_posix.socket(address.any.family, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+        defer xev_posix.close(gone);
+        try xev_posix.bind(gone, &address.any, len);
+        try xev_posix.getsockname(gone, &address.any, &len);
+    }
+    const sock = try xev_posix.socket(address.any.family, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    defer xev_posix.close(sock);
+    try xev_posix.connect(sock, &address.any, len);
+    _ = try xev_posix.send(sock, "hello", 0);
+
+    var buf: [16]u8 = undefined;
+    var iov: [1]posix.iovec = .{.{ .base = &buf, .len = buf.len }};
+    var msg: linux.msghdr = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = null,
+        .controllen = 0,
+        .flags = 0,
+    };
+    var result: ?ReadError!usize = null;
+    var c: Completion = .{
+        .op = .{ .recvmsg = .{ .fd = sock, .msghdr = &msg } },
+        .userdata = &result,
+        .callback = (struct {
+            fn callback(ud: ?*anyopaque, _: *Loop, _: *Completion, r: Result) CallbackAction {
+                @as(*?ReadError!usize, @ptrCast(@alignCast(ud.?))).* = r.recvmsg;
+                return .disarm;
+            }
+        }).callback,
+    };
+    loop.add(&c);
+    try loop.run(.until_done);
+    try testing.expectError(error.ConnectionRefused, result.?);
 }
 
 test "epoll: timer cancellation" {

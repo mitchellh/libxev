@@ -36,6 +36,14 @@ pub fn UDP(comptime xev: type) type {
     };
 }
 
+/// The sender of the datagram a read took, or 0.0.0.0:0 when it took none: a
+/// read that fails leaves `addr` as it was before.
+fn takeSender(addr: *posix.sockaddr) std.Io.net.IpAddress {
+    if (addr.family == posix.AF.UNSPEC) return .{ .ip4 = .unspecified(0) };
+    defer addr.family = posix.AF.UNSPEC; // for when the read is rearmed
+    return net.Address.initPosix(@alignCast(addr)).toIpAddress();
+}
+
 /// UDP implementation that uses sendto/recvfrom.
 fn UDPSendto(comptime xev: type) type {
     return struct {
@@ -88,6 +96,8 @@ fn UDPSendto(comptime xev: type) type {
         /// requeue the read if additional reads want to be performed. Additional
         /// reads simultaneously can be queued by calling this multiple times. Note
         /// that depending on the backend, the reads can happen out of order.
+        ///
+        /// The callback's `addr` is the sender, or 0.0.0.0:0 when the read failed.
         pub fn read(
             self: Self,
             loop: *xev.Loop,
@@ -134,7 +144,7 @@ fn UDPSendto(comptime xev: type) type {
                                     l_inner,
                                     c_inner,
                                     s_inner,
-                                    net.Address.initPosix(@alignCast(&c_inner.op.recvfrom.addr)).toIpAddress(),
+                                    takeSender(@alignCast(&c_inner.op.recvfrom.addr)),
                                     initFd(c_inner.op.recvfrom.fd),
                                     c_inner.op.recvfrom.buffer,
                                     r.recvfrom,
@@ -142,6 +152,7 @@ fn UDPSendto(comptime xev: type) type {
                             }
                         }).callback,
                     };
+                    c.op.recvfrom.addr.family = posix.AF.UNSPEC;
 
                     loop.add(c);
                 },
@@ -315,7 +326,7 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                                     l_inner,
                                     c_inner,
                                     s_inner,
-                                    net.Address.initPosix(@alignCast(&c_inner.op.recvfrom.addr)).toIpAddress(),
+                                    takeSender(@alignCast(&c_inner.op.recvfrom.addr)),
                                     initFd(c_inner.op.recvfrom.fd),
                                     c_inner.op.recvfrom.buffer,
                                     r.recvfrom,
@@ -323,6 +334,7 @@ fn UDPSendtoIOCP(comptime xev: type) type {
                             }
                         }).callback,
                     };
+                    c.op.recvfrom.addr.family = posix.AF.UNSPEC;
 
                     loop.add(c);
                 },
@@ -475,6 +487,8 @@ fn UDPSendMsg(comptime xev: type) type {
         /// requeue the read if additional reads want to be performed. Additional
         /// reads simultaneously can be queued by calling this multiple times. Note
         /// that depending on the backend, the reads can happen out of order.
+        ///
+        /// The callback's `addr` is the sender, or 0.0.0.0:0 when the read failed.
         pub fn read(
             self: Self,
             loop: *xev.Loop,
@@ -513,6 +527,7 @@ fn UDPSendMsg(comptime xev: type) type {
                     },
                 },
             };
+            s.op.recv.addr_buffer.family = posix.AF.UNSPEC;
 
             switch (s.op.recv.buf) {
                 .slice => |v| {
@@ -552,7 +567,7 @@ fn UDPSendMsg(comptime xev: type) type {
                             l_inner,
                             c_inner,
                             s_inner,
-                            net.Address.initPosix(@ptrCast(&s_inner.op.recv.addr_buffer)).toIpAddress(),
+                            takeSender(@ptrCast(&s_inner.op.recv.addr_buffer)),
                             initFd(c_inner.op.recvmsg.fd),
                             s_inner.op.recv.buf,
                             if (r.recvmsg) |v| v else |err| err,
@@ -1012,5 +1027,120 @@ fn UDPTests(comptime xev: type, comptime Impl: type) type {
 
             try loop.run(.until_done);
         }
+
+        test "UDP: a read that fails has no sender" {
+            // io_uring logs this error as an unexpected one.
+            if (xev.dynamic or xev.backend == .io_uring) return error.SkipZigTest;
+            if (builtin.os.tag == .windows or builtin.os.tag == .freebsd) return error.SkipZigTest;
+
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+
+            // Nobody is at the other end.
+            const address = try std.Io.net.IpAddress.parse("127.0.0.1", 3133);
+            const client = try Impl.init(address);
+            defer xev_posix.close(client.fd);
+            const posix_addr = net.Address.fromIpAddress(address);
+            try xev_posix.connect(client.fd, &posix_addr.any, posix_addr.getOsSockLen());
+            _ = try xev_posix.send(client.fd, "hello", 0);
+
+            var read: OneRead = .{};
+            read.start(&loop, client);
+            try loop.run(.until_done);
+            try read.expectFailed();
+        }
+
+        test "UDP: a canceled read has no sender" {
+            // epoll doesn't tell a canceled operation.
+            if (xev.dynamic or xev.backend == .epoll) return error.SkipZigTest;
+            if (builtin.os.tag == .freebsd) return error.SkipZigTest;
+
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+
+            const address = try std.Io.net.IpAddress.parse("127.0.0.1", 3134);
+            const server = try Impl.init(address);
+            try server.bind(address);
+            var read: OneRead = .{};
+            read.start(&loop, server);
+            try loop.run(.no_wait);
+
+            var c_cancel: xev.Completion = .{ .op = .{ .cancel = .{ .c = &read.c } } };
+            loop.add(&c_cancel);
+            try loop.run(.until_done);
+            try read.expectFailed();
+
+            var c_close: xev.Completion = undefined;
+            server.close(&loop, &c_close, void, null, (struct {
+                fn callback(_: ?*void, _: *xev.Loop, _: *xev.Completion, _: Impl, _: xev.CloseError!void) xev.CallbackAction {
+                    return .disarm;
+                }
+            }).callback);
+            try loop.run(.until_done);
+        }
+
+        test "UDP: a read whose datagram another read took" {
+            // Only epoll wakes both: each has a descriptor of its own there.
+            if (xev.dynamic or xev.backend != .epoll) return error.SkipZigTest;
+
+            var loop = try xev.Loop.init(.{});
+            defer loop.deinit();
+
+            const address = try std.Io.net.IpAddress.parse("127.0.0.1", 3135);
+            const posix_addr = net.Address.fromIpAddress(address);
+            const server = try Impl.init(address);
+            defer xev_posix.close(server.fd);
+            try server.bind(address);
+            var reads: [2]OneRead = .{ .{}, .{} };
+            for (&reads) |*read| read.start(&loop, server);
+            try loop.run(.no_wait);
+
+            const client = try Impl.init(address);
+            defer xev_posix.close(client.fd);
+            try xev_posix.connect(client.fd, &posix_addr.any, posix_addr.getOsSockLen());
+            _ = try xev_posix.send(client.fd, "hello", 0);
+            try loop.run(.until_done);
+
+            const second: usize = if (reads[0].result.?) |_| 1 else |_| 0;
+            try std.testing.expectEqual(@as(usize, 5), try reads[1 - second].result.?);
+            try std.testing.expectError(error.WouldBlock, reads[second].result.?);
+            try reads[second].expectFailed();
+        }
+
+        const OneRead = struct {
+            c: xev.Completion = undefined,
+            s: Impl.State = undefined,
+            buf: [16]u8 = undefined,
+            result: ?xev.ReadError!usize = null,
+            sender: std.Io.net.IpAddress = undefined,
+
+            fn start(self: *OneRead, loop: *xev.Loop, socket: Impl) void {
+                socket.read(loop, &self.c, &self.s, .{ .slice = &self.buf }, OneRead, self, callback);
+            }
+
+            fn callback(
+                ud: ?*OneRead,
+                _: *xev.Loop,
+                _: *xev.Completion,
+                _: *Impl.State,
+                addr: std.Io.net.IpAddress,
+                _: Impl,
+                _: xev.ReadBuffer,
+                r: xev.ReadError!usize,
+            ) xev.CallbackAction {
+                ud.?.result = r;
+                ud.?.sender = addr;
+                return .disarm;
+            }
+
+            fn expectFailed(self: *const OneRead) !void {
+                const result = self.result orelse return error.CallbackNeverRan;
+                if (result) |n| {
+                    std.debug.print("read {d} bytes\n", .{n});
+                    return error.ReadSucceeded;
+                } else |_| {}
+                try std.testing.expectEqual(std.Io.net.IpAddress{ .ip4 = .unspecified(0) }, self.sender);
+            }
+        };
     };
 }
